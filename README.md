@@ -5,19 +5,31 @@ A local [kind](https://kind.sigs.k8s.io/) cluster for learning Kubernetes loggin
 ```mermaid
 flowchart LR
   subgraph pods["Pods (any namespace)"]
-    a["clusterFlow: &quot;true&quot;<br/>demo-collected, Loki, MinIO,<br/>Grafana, Prometheus"]
+    a["clusterFlow: #quot;true#quot;<br/>demo-collected, Loki, MinIO,<br/>Grafana, Prometheus"]
     b["no label<br/>demo-ignored, logging"]
   end
-  a -- /var/log/containers --> fb
-  b -- /var/log/containers --> fb
-  fb["Fluent Bit<br/>FluentbitAgent<br/>(DaemonSet)"] -- forward --> fd["Fluentd<br/>Logging<br/>(StatefulSet)"]
-  fd -- "ClusterFlow<br/>match labels clusterFlow=true" --> co["ClusterOutput loki"]
-  fd -. "no match: dropped" .-> x(( ))
-  co -- push --> gw["loki-gateway"]
-  gw --> w["loki-write ×2"] --> s3[("MinIO<br/>(Silo)")]
-  r["loki-read ×2"] --> s3
-  bk["loki-backend"] --> s3
-  graf["Grafana"] -- LogQL --> gw --> r
+  fb["Fluent Bit<br/>FluentbitAgent<br/>(DaemonSet)"]
+  fd["Fluentd<br/>Logging<br/>(StatefulSet)"]
+  co["ClusterOutput loki"]
+  x["dropped"]
+  gw["loki-gateway"]
+  w["loki-write ×2"]
+  r["loki-read ×2"]
+  bk["loki-backend"]
+  s3[("MinIO<br/>(Silo)")]
+  graf["Grafana"]
+  a -- "/var/log/containers" --> fb
+  b -- "/var/log/containers" --> fb
+  fb -- "forward" --> fd
+  fd -- "ClusterFlow: match clusterFlow=true" --> co
+  fd -. "no match" .-> x
+  co -- "push" --> gw
+  gw --> w
+  w --> s3
+  r --> s3
+  bk --> s3
+  graf -- "LogQL" --> gw
+  gw --> r
 ```
 
 The setup follows the [kubelynx](../kubelynx) lab: the same `make` workflow, the same kind layout (1 control plane + 2 workers), and the same HTTPS gateway on `*.localhost` with a local CA.
