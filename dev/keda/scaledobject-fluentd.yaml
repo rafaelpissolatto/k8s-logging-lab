@@ -1,0 +1,73 @@
+# Autoscales the Fluentd StatefulSet the operator creates (logging/lab-fluentd).
+#
+# Hand-off between the operator and KEDA: the operator only sets the
+# StatefulSet's replicas when Logging spec.fluentd.scaling.replicas > 0, so
+# dev/logging/00-logging.yaml leaves it unset and KEDA's HPA owns the count.
+# Set both and they fight: the operator resets replicas on every reconcile.
+#
+# Two triggers; the HPA follows whichever asks for more replicas:
+#
+#   records  Records/s Fluentd receives from Fluent Bit (everything, before
+#            the ClusterFlow drops unmatched ones), per replica
+#            (AverageValue). Scenario: `make load-on`.
+#   backlog  Chunks queued in the Loki output buffer. Scenario: `make
+#            loki-outage`. More replicas don't help Fluentd flush to a Loki
+#            that is down: this trigger exists to show that.
+#
+# Thresholds and timings are lab-sized (fast to react, fast to come back);
+# tune them and `kubectl apply -f` this file.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: fluentd
+  namespace: logging
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: lab-fluentd
+  minReplicaCount: 3
+  maxReplicaCount: 4
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - type: Pods
+              value: 2
+              periodSeconds: 30
+        # Scale-down is where podManagementPolicy: Parallel and the buffer
+        # PVCs matter: several pods can go at once, leaving their buffers
+        # on PVCs no pod mounts (see scaling.drain in 00-logging.yaml).
+        scaleDown:
+          stabilizationWindowSeconds: 60
+          policies:
+            - type: Pods
+              value: 3
+              periodSeconds: 30
+  triggers:
+    - type: prometheus
+      name: records
+      metricType: AverageValue
+      metadata:
+        serverAddress: http://prometheus-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090
+        query: sum(rate(fluentd_router_records_total{namespace="logging"}[1m]))
+        threshold: "100"
+        ignoreNullValues: "true"
+    - type: prometheus
+      name: backlog
+      metricType: AverageValue
+      metadata:
+        serverAddress: http://prometheus-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090
+        query: sum(fluentd_output_status_buffer_queue_length{namespace="logging", type="loki"})
+        threshold: "5"
+        ignoreNullValues: "true"
+    - type: prometheus
+      name: fake
+      metricType: AverageValue
+      metadata:
+        serverAddress: http://prometheus-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090
+        query: vector(20)
+        threshold: "5"
+        ignoreNullValues: "true"

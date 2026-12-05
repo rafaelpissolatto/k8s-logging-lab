@@ -1,0 +1,67 @@
+# Fluent Bit, the node agent: a DaemonSet that tails every container log on
+# its node (/var/log/containers/*.log, CRI format on kind), enriches each
+# record with Kubernetes metadata (namespace, pod, container and the pod's
+# labels, among them clusterFlow) and forwards everything to Fluentd.
+#
+# Fluent Bit does NOT filter on clusterFlow: label selection is the
+# ClusterFlow's job, on the Fluentd side (30-clusterflow.yaml). That keeps
+# routing in one place, and lets you add Flows for other labels later
+# without touching the agents.
+#
+# An empty loggingRef ties it to the Logging with an empty loggingRef
+# (00-logging.yaml).
+apiVersion: logging.banzaicloud.io/v1beta1
+kind: FluentbitAgent
+metadata:
+  name: lab
+spec:
+  # The Fluent Bit version logging-operator 6.9.0 defaults to (and is tested
+  # with), pinned here so it is visible.
+  image:
+    repository: ghcr.io/fluent/fluent-bit
+    tag: 5.1.2
+  # Since operator 6.x the metrics endpoint is off unless enabled: true
+  # (serviceMonitor alone creates nothing).
+  metrics:
+    enabled: true
+    serviceMonitor: true
+  # Hot reload (as in prod): a config-reloader sidecar watches the config
+  # Secret and calls Fluent Bit's POST /api/v2/reload (on the metrics port,
+  # 2020), and Fluent Bit runs with --enable-hot-reload. Without it, the
+  # operator puts a checksum/<config> annotation on the pod template, so every
+  # config change (e.g. Fluentd scaling between 1 and >1 replicas, see
+  # README "Known issue") restarts the whole DaemonSet. With it, the pods stay
+  # and reload in place.
+  configHotReload:
+    image:
+      repository: ghcr.io/kube-logging/logging-operator/config-reloader
+      tag: 6.9.0
+    resources:
+      requests:
+        cpu: 10m
+        memory: 16Mi
+      limits:
+        memory: 64Mi
+  # A reload pauses the inputs and waits for them to finish; with an output
+  # down that can hang. This forces the reload after Grace
+  # (Hot_Reload.Ensure_Thread_Safety off), at the risk of a SIGSEGV that
+  # kubelet then restarts. On, as in prod.
+  forceHotReloadAfterGrace: true
+  # Pod labels are what the ClusterFlow matches on, so keep them (the
+  # default) and skip annotations, which nothing here uses.
+  filterKubernetes:
+    Labels: "On"
+    Annotations: "Off"
+    Merge_Log: "Off"
+  # Fluent Bit runs on the control-plane node too, to collect the logs of
+  # the pods that land there.
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi

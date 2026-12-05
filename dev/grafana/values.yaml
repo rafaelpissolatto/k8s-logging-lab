@@ -1,0 +1,59 @@
+# Grafana (grafana-community/grafana chart): the UI of the lab, at
+# https://grafana.localhost. Loki holds the logs, Prometheus the pipeline's
+# metrics. Log in as admin; the chart generates the password into the
+# grafana Secret (`make grafana-password` prints it).
+podLabels:
+  # Collected by the ClusterFlow (dev/logging/30-clusterflow.yaml).
+  clusterFlow: "true"
+
+grafana.ini:
+  server:
+    root_url: https://grafana.localhost
+  analytics:
+    reporting_enabled: false
+    check_for_updates: false
+    check_for_plugin_updates: false
+
+datasources:
+  datasources.yaml:
+    apiVersion: 1
+    datasources:
+      # Queries go through the Loki gateway to the read path.
+      - name: Loki
+        uid: loki
+        type: loki
+        access: proxy
+        url: http://loki-gateway.loki.svc.cluster.local
+        isDefault: true
+        jsonData:
+          maxLines: 1000
+      - name: Prometheus
+        uid: prometheus
+        type: prometheus
+        access: proxy
+        url: http://prometheus-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090
+
+# Dashboards come from ConfigMaps labelled grafana_dashboard=1 in any
+# namespace; `make deploy-grafana` creates one from dev/grafana/dashboards/.
+sidecar:
+  dashboards:
+    enabled: true
+    label: grafana_dashboard
+    labelValue: "1"
+    searchNamespace: ALL
+    folderAnnotation: grafana_folder
+    provider:
+      foldersFromFilesStructure: true
+
+persistence:
+  enabled: false
+
+testFramework:
+  enabled: false
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    memory: 512Mi

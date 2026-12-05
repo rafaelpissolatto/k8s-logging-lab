@@ -1,0 +1,25 @@
+# The routing rule of the lab: collect the logs of every pod, in any
+# namespace, that carries the label
+#
+#   clusterFlow: "true"
+#
+# and send them to Loki. Every lab component that should be collected sets it
+# on its pod template: Loki, MinIO, Grafana, Prometheus and the
+# demo-collected log-generator. Pods without it (the demo-ignored
+# log-generator, and the logging namespace itself, so the pipeline doesn't
+# ship its own errors into a loop) are tailed by Fluent Bit but dropped here.
+#
+# The label must be on the pod (spec.template.metadata.labels), not on the
+# Deployment: Fluent Bit's Kubernetes filter reads pod labels.
+apiVersion: logging.banzaicloud.io/v1beta1
+kind: ClusterFlow
+metadata:
+  name: clusterflow-label
+  namespace: logging
+spec:
+  match:
+    - select:
+        labels:
+          clusterFlow: "true"
+  globalOutputRefs:
+    - loki

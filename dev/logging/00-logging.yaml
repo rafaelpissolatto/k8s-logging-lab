@@ -1,0 +1,115 @@
+# The Logging resource: the root of the pipeline. The operator turns it into
+# the Fluentd aggregator (a StatefulSet in controlNamespace). Fluent Bit is
+# configured separately, by the FluentbitAgent in 10-fluentbit-agent.yaml.
+#
+#   Fluent Bit (DaemonSet, every node)  -- forward -->  Fluentd (StatefulSet)
+#     tails /var/log/containers/*.log                     ClusterFlow: route
+#     adds Kubernetes metadata (labels!)                  ClusterOutput: Loki
+#
+# Cluster-scoped. ClusterFlows and ClusterOutputs are only read from
+# controlNamespace.
+apiVersion: logging.banzaicloud.io/v1beta1
+kind: Logging
+metadata:
+  name: lab
+spec:
+  controlNamespace: logging
+  fluentd:
+    # Latest Fluentd image built for this operator release. "-full" carries
+    # every output plugin the operator supports, Loki included.
+    image:
+      repository: ghcr.io/kube-logging/logging-operator/fluentd
+      tag: 6.9.0-full
+    configReloaderImage:
+      repository: ghcr.io/kube-logging/logging-operator/config-reloader
+      tag: 6.9.0
+    bufferVolumeImage:
+      repository: ghcr.io/kube-logging/logging-operator/node-exporter
+      tag: 6.9.0
+    scaling:
+      # No replicas: KEDA owns the count (dev/keda/scaledobject-fluentd.yaml).
+      # The operator only writes the StatefulSet's replicas when this is > 0,
+      # and would then undo every scale KEDA makes.
+      # replicas: 1
+      #
+      # Parallel: the StatefulSet starts and stops pods all at once instead
+      # of one by one (OrderedReady, the default). Kept on purpose to
+      # reproduce its interaction with scale-down and buffer draining.
+      # podManagementPolicy is immutable on a StatefulSet: changing it on a
+      # running cluster fails unless spec.enableRecreateWorkloadOnImmutableFieldChange
+      # is true (or the StatefulSet is deleted by hand).
+      podManagementPolicy: Parallel
+      # How many Fluentd pods a rollout replaces at once (default: 1).
+      # Needs an operator built from PR #2403 and its CRDs: the 6.9.0 CRDs
+      # don't have this field, so kubectl apply rejects it. maxUnavailable
+      # also needs the MaxUnavailableStatefulSet feature gate (beta, on by
+      # default on Kubernetes 1.37).
+      updateStrategy:
+        type: RollingUpdate
+        rollingUpdate:
+          maxUnavailable: 10%   # 2 of 4 pods here; e.g. 10% for 60 pods
+      #
+      # When a scale-down removes a pod, its buffer PVC stays behind with
+      # whatever chunks were not flushed yet. The drainer starts a Job that
+      # mounts the orphaned PVC, flushes it, then labels it drained.
+      drain:
+        enabled: true
+        # Delete a buffer PVC once it is drained. A kept PVC pins its ordinal
+        # to the zone it ran in; with the zone spread (DoNotSchedule) a pod
+        # coming back can then find its zone already full and stay Pending.
+        # Fresh PVCs let the scheduler place every new pod in the emptiest zone.
+        deleteVolume: true
+    logLevel: info
+    # ServiceMonitors for Fluentd's Prometheus plugin and its buffer volume
+    # (kube-prometheus-stack, dev/prometheus/values.yaml, discovers them).
+    # enabled: true is required since operator 6.x; serviceMonitor alone
+    # creates nothing.
+    metrics:
+      enabled: true
+      serviceMonitor: true
+    bufferVolumeMetrics:
+      enabled: true
+      serviceMonitor: true
+    # On-disk buffer, so logs survive a Fluentd restart or a Loki outage.
+    bufferStorageVolume:
+      pvc:
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 2Gi
+          volumeMode: Filesystem
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 768Mi
+    # Ready only once Fluentd accepts forward connections. Without a probe a
+    # pod is Ready as soon as its containers start, so the Service sends it
+    # traffic early and a rollout moves on before Fluentd is up.
+    readinessProbe:
+      tcpSocket:
+        port: 24240
+      periodSeconds: 5
+      failureThreshold: 3
+    # One Fluentd pod per zone at a time (zones: dev/kind/kind-config.yaml).
+    # The buffer PVC pins each ordinal to the zone it first ran in, and a
+    # scale-down removes the highest ordinals, so ordinals alternating
+    # between zones keep the zones balanced in both directions.
+    topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: topology.kubernetes.io/zone
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: fluentd
+            app.kubernetes.io/component: fluentd
+            app.kubernetes.io/instance: lab
+    # Fluent Bit reaches Fluentd through this Service. PreferSameZone keeps
+    # each Fluent Bit on the Fluentd pods of its own zone (no cross-zone
+    # traffic, billed on AWS/GCP) and only falls back to other zones when its
+    # zone has no ready Fluentd pod. Older clusters: PreferClose (same meaning).
+    service:
+      spec:
+        trafficDistribution: PreferSameZone

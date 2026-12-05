@@ -1,0 +1,39 @@
+# Where matching logs go: Loki, through the chart's gateway (nginx), which
+# routes /loki/api/v1/push to the write path. A ClusterOutput must live in
+# the Logging's controlNamespace.
+#
+# Stream labels are chosen explicitly (low cardinality). The output's
+# configure_kubernetes_labels shortcut would also add pod_id and
+# container_id as labels, a new stream per pod restart.
+apiVersion: logging.banzaicloud.io/v1beta1
+kind: ClusterOutput
+metadata:
+  name: loki
+  namespace: logging
+spec:
+  loki:
+    url: http://loki-gateway.loki.svc.cluster.local
+    # Loki runs with auth_enabled: false (dev/loki/values.yaml). With
+    # multi-tenancy on, set the tenant (sent as X-Scope-OrgID) here.
+    # tenant: lab
+    labels:
+      namespace: $.kubernetes.namespace_name
+      pod: $.kubernetes.pod_name
+      container: $.kubernetes.container_name
+      node: $.kubernetes.host
+      app: $.kubernetes.labels.app
+    extra_labels:
+      cluster: logging-lab
+      pipeline: clusterflow
+    # The Kubernetes metadata is in the labels above; drop it from the line.
+    remove_keys:
+      - kubernetes
+    line_format: json
+    buffer:
+      timekey: 1m
+      timekey_wait: 30s
+      timekey_use_utc: true
+      flush_interval: 10s
+      flush_mode: interval
+      retry_forever: true
+      retry_max_interval: 30s

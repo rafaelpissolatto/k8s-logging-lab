@@ -1,0 +1,27 @@
+# kube-logging/logging-operator Helm values
+# (oci://ghcr.io/kube-logging/helm-charts/logging-operator).
+#
+# The chart installs only the operator and its CRDs. The pipeline itself
+# (Logging, FluentbitAgent, ClusterOutput, ClusterFlow) lives as plain
+# manifests in dev/logging/, so each resource can be read, changed and
+# re-applied on its own during the lab. That is why logging.enabled stays
+# false here.
+# CRDs from the subchart (the Makefile passes --skip-crds), so `helm upgrade`
+# to a newer operator also upgrades the CRDs. Helm's crds/ directory would
+# install them once and never touch them again.
+logging-operator-crds:
+  install: true
+
+monitoring:
+  serviceMonitor:
+    enabled: true
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+logging:
+  enabled: false

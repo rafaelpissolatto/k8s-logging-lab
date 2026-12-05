@@ -1,0 +1,180 @@
+# Two copies of kube-logging's log-generator (ghcr.io/kube-logging/log-generator),
+# identical except for one pod label:
+#
+#   demo-collected/log-generator  clusterFlow: "true"  -> ends up in Loki
+#   demo-ignored/log-generator    (no label)           -> tailed by Fluent Bit,
+#                                                         dropped by the ClusterFlow
+#
+# Plain manifests rather than the log-generator Helm chart, which has no
+# way to set pod labels. Config format: the chart's templates/configmap.yaml.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo-collected
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo-ignored
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: log-generator
+  namespace: demo-collected
+data:
+  config.toml: |-
+    [logging]
+    level = "info"
+
+    [message]
+    # -1: emit indefinitely
+    count = -1
+    randomise = true
+    event-per-sec = 2
+    byte-per-sec = 0
+
+    [api]
+    addr = ":11000"
+    basePath = "/"
+
+    [golang]
+    enabled = true
+
+    [nginx]
+    enabled = true
+
+    [apache]
+    enabled = false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: log-generator
+  namespace: demo-collected
+  labels:
+    app: log-generator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: log-generator
+  template:
+    metadata:
+      labels:
+        app: log-generator
+        # The one label the ClusterFlow selects (dev/logging/30-clusterflow.yaml).
+        clusterFlow: "true"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: log-generator
+          image: ghcr.io/kube-logging/log-generator:0.12.1
+          command: ["/loggen"]
+          ports:
+            - name: api
+              containerPort: 11000
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: config
+              mountPath: /conf/config.toml
+              subPath: config.toml
+      volumes:
+        - name: config
+          configMap:
+            name: log-generator
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: log-generator
+  namespace: demo-ignored
+data:
+  config.toml: |-
+    [logging]
+    level = "info"
+
+    [message]
+    count = -1
+    randomise = true
+    event-per-sec = 2
+    byte-per-sec = 0
+
+    [api]
+    addr = ":11000"
+    basePath = "/"
+
+    [golang]
+    enabled = true
+
+    [nginx]
+    enabled = true
+
+    [apache]
+    enabled = false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: log-generator
+  namespace: demo-ignored
+  labels:
+    app: log-generator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: log-generator
+  template:
+    metadata:
+      labels:
+        app: log-generator
+        # No clusterFlow label: these logs never reach Loki. Try
+        #   make label-ignored
+        # to add it and watch the namespace show up in Grafana.
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: log-generator
+          image: ghcr.io/kube-logging/log-generator:0.12.1
+          command: ["/loggen"]
+          ports:
+            - name: api
+              containerPort: 11000
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: config
+              mountPath: /conf/config.toml
+              subPath: config.toml
+      volumes:
+        - name: config
+          configMap:
+            name: log-generator

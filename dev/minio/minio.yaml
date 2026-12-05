@@ -1,0 +1,164 @@
+# S3-compatible object store for Loki's simple scalable mode (chunks, TSDB
+# index, ruler). Loki's community chart no longer bundles MinIO, and MinIO
+# Inc. stopped publishing images, so this runs Silo (docker.io/pgsty/silo),
+# the maintained community fork the Loki chart itself switched to. It is a
+# drop-in MinIO: same S3 API, same MINIO_* env vars, same /minio/health paths.
+#
+# Single node, single drive, plain HTTP: lab only.
+#
+# Credentials come from the minio-credentials Secret, which `make
+# deploy-minio` creates with a random password (and never overwrites).
+# Loki reads the same Secret (dev/loki/values.yaml).
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+  namespace: loki
+  labels:
+    app: minio
+spec:
+  selector:
+    app: minio
+  ports:
+    - name: s3
+      port: 9000
+      targetPort: s3
+    - name: console
+      port: 9001
+      targetPort: console
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: minio
+  namespace: loki
+  labels:
+    app: minio
+spec:
+  serviceName: minio
+  replicas: 1
+  selector:
+    matchLabels:
+      app: minio
+  template:
+    metadata:
+      labels:
+        app: minio
+        # Collected by the ClusterFlow (dev/logging/30-clusterflow.yaml).
+        clusterFlow: "true"
+    spec:
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: minio
+          image: docker.io/pgsty/silo:RELEASE.2026-11-12T00-00-00Z
+          args: ["server", "/data", "--console-address", ":9001"]
+          env:
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: MINIO_ROOT_USER
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: MINIO_ROOT_PASSWORD
+            # The console is served at https://minio.localhost through the
+            # gateway; without this it builds redirects to the pod address.
+            - name: MINIO_BROWSER_REDIRECT_URL
+              value: https://minio.localhost
+          ports:
+            - name: s3
+              containerPort: 9000
+            - name: console
+              containerPort: 9001
+          readinessProbe:
+            httpGet:
+              path: /minio/health/ready
+              port: s3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /minio/health/live
+              port: s3
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi
+
+---
+# Creates Loki's buckets once MinIO answers. Idempotent (--ignore-existing),
+# so `make deploy-minio` can delete and re-run it.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: minio-buckets
+  namespace: loki
+spec:
+  backoffLimit: 10
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: OnFailure
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mc
+          image: docker.io/pgsty/mc:RELEASE.2026-11-12T00-00-00Z
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              until mc alias set lab http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null 2>&1; do
+                echo "waiting for minio..."; sleep 3
+              done
+              for b in loki-chunks loki-ruler loki-admin; do
+                mc mb --ignore-existing "lab/$b"
+              done
+              mc ls lab
+          env:
+            - name: HOME
+              value: /tmp
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: MINIO_ROOT_USER
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: MINIO_ROOT_PASSWORD
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]

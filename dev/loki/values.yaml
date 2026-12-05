@@ -1,0 +1,126 @@
+# Loki (grafana-community/loki chart) in simple scalable mode: three
+# targets, each its own workload:
+#   write   (StatefulSet) distributor + ingester: receives pushes from Fluentd
+#   read    (Deployment)  query-frontend + querier: answers Grafana/logcli
+#   backend (StatefulSet) compactor, index gateway, query scheduler, ruler
+# with chunks and the TSDB index in S3 (MinIO, dev/minio/minio.yaml), and the
+# chart's nginx gateway in front (Service loki-gateway), which routes push
+# requests to write and queries to read. Fluentd pushes to
+# http://loki-gateway.loki.svc.cluster.local (dev/logging/20-clusteroutput-loki.yaml).
+#
+# Simple scalable is deprecated upstream and goes away in Loki 4; it is still
+# supported on 3.x, and it shows the read/write split clearly in a lab.
+#
+# The Loki image tag is set by the Makefile (LOKI_VERSION).
+deploymentMode: SimpleScalable
+
+defaults:
+  # The chart runs Loki with -config.expand-env=true, so ${VAR} in the config
+  # below is read from the environment: the S3 credentials come from the
+  # minio-credentials Secret instead of this file.
+  extraEnvFrom:
+    - secretRef:
+        name: minio-credentials
+  # Collected by the ClusterFlow (dev/logging/30-clusterflow.yaml): Loki's
+  # own logs land in Loki.
+  podLabels:
+    clusterFlow: "true"
+
+loki:
+  # Single tenant ("fake"): no X-Scope-OrgID header needed by Fluentd or
+  # Grafana. Turn it on to try multi-tenancy (ClusterOutput spec.loki.tenant).
+  auth_enabled: false
+  commonConfig:
+    replication_factor: 1
+  schemaConfig:
+    configs:
+      - from: "2025-01-01"
+        store: tsdb
+        object_store: s3
+        schema: v13
+        index:
+          prefix: loki_index_
+          period: 24h
+  storage:
+    type: s3
+    bucketNames:
+      chunks: loki-chunks
+      ruler: loki-ruler
+      admin: loki-admin
+    s3:
+      endpoint: minio.loki.svc.cluster.local:9000
+      region: us-east-1
+      accessKeyId: ${MINIO_ROOT_USER}
+      secretAccessKey: ${MINIO_ROOT_PASSWORD}
+      s3ForcePathStyle: true
+      insecure: true
+  limits_config:
+    retention_period: 72h
+    allow_structured_metadata: true
+    volume_enabled: true
+    # The lab's log-generators are bursty at start-up; keep the defaults
+    # from rejecting them.
+    ingestion_rate_mb: 10
+    ingestion_burst_size_mb: 20
+  compactor:
+    retention_enabled: true
+    delete_request_store: s3
+  # Powers Grafana's Logs Drilldown patterns tab.
+  pattern_ingester:
+    enabled: true
+
+write:
+  replicas: 2
+  persistence:
+    size: 5Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+
+read:
+  replicas: 2
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+
+backend:
+  replicas: 1
+  persistence:
+    size: 5Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+
+gateway:
+  enabled: true
+  replicas: 1
+  podLabels:
+    clusterFlow: "true"
+
+# Memcached caches allocate GiBs by default; not worth it for a lab.
+chunksCache:
+  enabled: false
+resultsCache:
+  enabled: false
+
+lokiCanary:
+  enabled: false
+test:
+  enabled: false
+
+monitoring:
+  serviceMonitor:
+    enabled: true
+  dashboards:
+    enabled: false
+  rules:
+    enabled: false

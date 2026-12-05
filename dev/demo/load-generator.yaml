@@ -1,0 +1,87 @@
+# Load for the Fluentd autoscaling scenarios (dev/keda/). Starts at 0
+# replicas: `make load-on` scales it up (LOAD_REPLICAS, default 3), `make
+# load-off` back to 0. Each replica is set to 250 events/s (Fluent Bit measures ~450 records/s), labelled
+# clusterFlow="true", so they go all the way to Loki.
+#
+# With the ScaledObject's 100 records/s per Fluentd replica, 3 replicas
+# (~750/s) ask for the maximum of 4 Fluentd pods.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo-load
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: log-generator
+  namespace: demo-load
+data:
+  config.toml: |-
+    [logging]
+    level = "info"
+
+    [message]
+    count = -1
+    randomise = true
+    event-per-sec = 250
+    byte-per-sec = 0
+
+    [api]
+    addr = ":11000"
+    basePath = "/"
+
+    [golang]
+    enabled = true
+
+    [nginx]
+    enabled = true
+
+    [apache]
+    enabled = false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: log-generator
+  namespace: demo-load
+  labels:
+    app: load-generator
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: load-generator
+  template:
+    metadata:
+      labels:
+        app: load-generator
+        clusterFlow: "true"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: log-generator
+          image: ghcr.io/kube-logging/log-generator:0.12.1
+          command: ["/loggen"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: config
+              mountPath: /conf/config.toml
+              subPath: config.toml
+      volumes:
+        - name: config
+          configMap:
+            name: log-generator

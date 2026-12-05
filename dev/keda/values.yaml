@@ -1,0 +1,29 @@
+# KEDA (kedacore/keda chart): event-driven autoscaling. Here it scales the
+# Fluentd StatefulSet (dev/keda/scaledobject-fluentd.yaml) on Prometheus
+# metrics. KEDA creates and owns an HPA (keda-hpa-fluentd) for it.
+
+# Collected by the ClusterFlow (dev/logging/30-clusterflow.yaml): KEDA's
+# scaling decisions end up in Loki.
+podLabels:
+  keda:
+    clusterFlow: "true"
+  metricsAdapter:
+    clusterFlow: "true"
+  webhooks:
+    clusterFlow: "true"
+
+# KEDA's own metrics (scaler errors, metric values it read, active state),
+# scraped by kube-prometheus-stack.
+prometheus:
+  operator:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+  metricServer:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+  webhooks:
+    enabled: true
+    serviceMonitor:
+      enabled: true

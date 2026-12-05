@@ -1,0 +1,35 @@
+# One control plane + two workers, so the Fluent Bit DaemonSet runs on three
+# nodes and each one tails only the container logs of its own node.
+#
+# Host ports @HTTP_PORT@/@HTTPS_PORT@ (80/443 by default; `make cluster`
+# fills them in from GATEWAY_HTTP_PORT/GATEWAY_HTTPS_PORT) map to NodePorts
+# 30080/30443 on the control-plane node: the NGINX Gateway Fabric data
+# plane's HTTP and HTTPS listeners (dev/gateway/).
+#
+# Zones: each node gets topology.kubernetes.io/zone, like a cloud node, to
+# test zone-aware routing (Fluent Bit -> Fluentd stays in its zone) and zone
+# spread of the Fluentd pods. zone-a: control plane + worker, zone-b: worker2.
+# Fluentd only runs on the workers, so each zone has one Fluentd node.
+#
+# kind only applies port mappings and node labels when it creates a cluster,
+# so changing them requires `make clean setup` (or `make zones` on a running
+# cluster).
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: @HTTP_PORT@
+        protocol: TCP
+      - containerPort: 30443
+        hostPort: @HTTPS_PORT@
+        protocol: TCP
+    labels:
+      topology.kubernetes.io/zone: zone-a
+  - role: worker
+    labels:
+      topology.kubernetes.io/zone: zone-a
+  - role: worker
+    labels:
+      topology.kubernetes.io/zone: zone-b

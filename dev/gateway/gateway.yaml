@@ -1,0 +1,132 @@
+# One Gateway, reached through kind's host port mappings:
+#   - https (443): TLS terminated with the localhost-tls cert
+#     (dev/scripts/gen-certs.sh, created as a Secret by `make deploy-gateway`)
+#   - http  (80):  only redirects to https
+# and a route per app, attached to the https listener. *.localhost resolves
+# to 127.0.0.1 in browsers and curl, so no /etc/hosts edits are needed.
+# `make deploy-gateway` fills in @HTTPS_PORT@.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: gateway
+  namespace: nginx-gateway
+spec:
+  gatewayClassName: nginx
+  listeners:
+    - name: https
+      port: 443
+      protocol: HTTPS
+      hostname: "*.localhost"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: localhost-tls
+      allowedRoutes:
+        namespaces:
+          from: All
+    # Only routes from nginx-gateway (just the redirect below), so nothing
+    # can be served over plain HTTP by accident.
+    - name: http
+      port: 80
+      protocol: HTTP
+      hostname: "*.localhost"
+      allowedRoutes:
+        namespaces:
+          from: Same
+
+---
+# Everything on plain HTTP goes to the same URL over HTTPS, on the host's
+# HTTPS port. 302 rather than 301 so browsers don't cache the redirect if
+# this setup changes.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: https-redirect
+  namespace: nginx-gateway
+spec:
+  parentRefs:
+    - name: gateway
+      sectionName: http
+  hostnames: ["*.localhost"]
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            port: @HTTPS_PORT@
+            statusCode: 302
+
+---
+# Grafana: Explore the logs in Loki and the pipeline metrics in Prometheus.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: grafana
+  namespace: monitoring
+spec:
+  parentRefs:
+    - name: gateway
+      namespace: nginx-gateway
+      sectionName: https
+  hostnames: ["grafana.localhost"]
+  rules:
+    - backendRefs:
+        - name: grafana
+          port: 80
+
+---
+# Prometheus UI (no auth in this lab cluster).
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: prometheus
+  namespace: monitoring
+spec:
+  parentRefs:
+    - name: gateway
+      namespace: nginx-gateway
+      sectionName: https
+  hostnames: ["prometheus.localhost"]
+  rules:
+    - backendRefs:
+        - name: prometheus-kube-prometheus-prometheus
+          port: 9090
+
+---
+# Loki's API through the chart's nginx gateway (read and write paths), for
+# logcli and curl from the host, e.g.
+#   logcli --addr=https://loki.localhost query '{namespace="demo-collected"}'
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: loki
+  namespace: loki
+spec:
+  parentRefs:
+    - name: gateway
+      namespace: nginx-gateway
+      sectionName: https
+  hostnames: ["loki.localhost"]
+  rules:
+    - backendRefs:
+        - name: loki-gateway
+          port: 80
+
+---
+# MinIO (Silo) web console: browse the chunks Loki writes to object storage.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: minio-console
+  namespace: loki
+spec:
+  parentRefs:
+    - name: gateway
+      namespace: nginx-gateway
+      sectionName: https
+  hostnames: ["minio.localhost"]
+  rules:
+    - backendRefs:
+        - name: minio
+          port: 9001

@@ -1,0 +1,91 @@
+# Zone-aware alternative to scaledobject-fluentd.yaml (apply one or the
+# other: both target lab-fluentd). Switch with `make autoscaling-zones` /
+# `make autoscaling-simple`.
+#
+# With trafficDistribution: PreferSameZone (00-logging.yaml), every zone's
+# Fluentd pods take the log volume of that zone's nodes. Sizing on the
+# cluster-wide average then under-sizes the busiest zone. This one:
+#
+#   1. sizes on the busiest zone: records/s of the zone that receives the
+#      most, per Fluentd pod (300/s here), is the pods every zone needs;
+#   2. rounds up to a multiple of the number of zones, so the topology
+#      spread (maxSkew: 1) gives every zone the same number of pods:
+#      2 -> 4 -> 6 here, 3 -> 6 -> 9 with three zones.
+#
+#   desired replicas = ceil(max(busiest / 300, backlog / 5 / zones)) * zones
+#
+# KEDA's scalingModifiers turn the triggers into that formula; the HPA gets
+# the result as one metric with target 1, so its value is the replica count.
+# The per-zone join needs kube-state-metrics (dev/prometheus/values.yaml):
+# kube_pod_info (pod -> node) and kube_node_labels (node -> zone).
+#
+# Scenario: `make load-on LOAD_ZONE=zone-b LOAD_REPLICAS=1` puts ~450
+# records/s on zone-b only: ceil(450 / 300) = 2 per zone -> 4 replicas (2+2).
+# LOAD_REPLICAS=2: ~900/s -> 3 per zone -> 6 (3+3). Measured: 2 -> 4 -> 6 and
+# back 6 -> 4 -> 2, the zones even at every step.
+#
+# Keep minReplicaCount >= the number of zones: a zone without Fluentd sends
+# its Fluent Bit to another zone, and those keepalive connections stay
+# cross-zone after the zone gets Fluentd back, until they are recycled.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: fluentd
+  namespace: logging
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: lab-fluentd
+  # At least one Fluentd pod per zone, or that zone's Fluent Bit goes
+  # cross-zone. Multiples of the zone count.
+  minReplicaCount: 2
+  maxReplicaCount: 6
+  advanced:
+    scalingModifiers:
+      formula: "ceil(max(busiest / 300, backlog / 5 / zones)) * zones"
+      target: "1"
+      metricType: AverageValue
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - type: Pods
+              value: 2
+              periodSeconds: 30
+        scaleDown:
+          stabilizationWindowSeconds: 60
+          policies:
+            - type: Pods
+              value: 2
+              periodSeconds: 30
+  triggers:
+    # Records/s of the busiest zone: per Fluentd pod, joined pod -> node -> zone.
+    - type: prometheus
+      name: busiest
+      metadata:
+        serverAddress: http://prometheus-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090
+        query: >-
+          max(sum by (label_topology_kubernetes_io_zone) (
+            sum by (node) (
+              rate(fluentd_router_records_total{namespace="logging"}[1m])
+              * on (namespace, pod) group_left (node) kube_pod_info{namespace="logging"}
+            )
+            * on (node) group_left (label_topology_kubernetes_io_zone) kube_node_labels
+          )) or vector(0)
+        threshold: "1"
+    - type: prometheus
+      name: backlog
+      metadata:
+        serverAddress: http://prometheus-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090
+        query: sum(fluentd_output_status_buffer_queue_length{namespace="logging", type="loki"}) or vector(0)
+        threshold: "1"
+    # Zones with nodes. A constant in a real cluster; a query keeps the
+    # formula the same for 2 or 3 zones.
+    - type: prometheus
+      name: zones
+      metadata:
+        serverAddress: http://prometheus-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090
+        query: count(count by (label_topology_kubernetes_io_zone) (kube_node_labels{label_topology_kubernetes_io_zone!=""}))
+        threshold: "1"

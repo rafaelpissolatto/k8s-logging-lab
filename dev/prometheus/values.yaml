@@ -1,0 +1,65 @@
+# kube-prometheus-stack values for the logging lab.
+# Prometheus is here for the pipeline's own metrics: Fluent Bit, Fluentd
+# (incl. buffer volumes), the logging operator and Loki, all discovered
+# through ServiceMonitors. Grafana is installed separately (dev/grafana/),
+# with Loki and this Prometheus as data sources.
+alertmanager:
+  enabled: false
+
+grafana:
+  enabled: false
+
+nodeExporter:
+  enabled: false
+
+# Only for zone-aware Fluentd autoscaling (dev/keda/scaledobject-fluentd-zones.yaml):
+# kube_pod_info maps a Fluentd pod to its node, kube_node_labels a node to
+# its zone. Just the pods and nodes collectors, to keep it small.
+kubeStateMetrics:
+  enabled: true
+kube-state-metrics:
+  collectors:
+    - pods
+    - nodes
+  metricLabelsAllowlist:
+    - nodes=[topology.kubernetes.io/zone]
+
+# kind's control-plane components listen on localhost only: these targets
+# would always be down.
+kubeEtcd:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+kubeProxy:
+  enabled: false
+
+prometheusOperator:
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
+
+prometheus:
+  prometheusSpec:
+    # The logging operator and Loki create their ServiceMonitors
+    # outside this Helm release, so they won't carry its selector labels.
+    # Discover every ServiceMonitor/PodMonitor in the cluster instead.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    retention: 6h
+    # The ClusterFlow selects this label (dev/logging/30-clusterflow.yaml),
+    # so Prometheus' own logs end up in Loki too.
+    podMetadata:
+      labels:
+        clusterFlow: "true"
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 768Mi
