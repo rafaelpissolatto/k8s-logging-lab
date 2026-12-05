@@ -32,7 +32,7 @@ flowchart LR
   gw --> r
 ```
 
-The setup follows the [kubelynx](../kubelynx) lab: the same `make` workflow, the same kind layout (1 control plane + 2 workers), and the same HTTPS gateway on `*.localhost` with a local CA.
+The setup follows the [kubelynx](https://github.com/rafaelpissolatto/kubelynx) lab: the same `make` workflow, the same kind layout (1 control plane + 2 workers), and the same HTTPS gateway on `*.localhost` with a local CA.
 
 ## Versions
 
@@ -82,7 +82,7 @@ make grafana-password # Grafana admin password
 To reuse the CA you already trusted for kubelynx instead of trusting a new one:
 
 ```sh
-make setup CA_DIR=$HOME/github/rafaelpissolatto/kubelynx/dev/gateway/certs
+make setup CA_DIR=/path/to/kubelynx/dev/gateway/certs
 ```
 
 ## How the pipeline is built
