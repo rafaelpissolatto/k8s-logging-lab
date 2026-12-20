@@ -1,26 +1,39 @@
 # kube-prometheus-stack values for the logging lab.
 # Prometheus is here for the pipeline's own metrics: Fluent Bit, Fluentd
 # (incl. buffer volumes), the logging operator and Loki, all discovered
-# through ServiceMonitors. Grafana is installed separately (dev/grafana/),
-# with Loki and this Prometheus as data sources.
+# through ServiceMonitors, plus the cluster itself (kubelet/cAdvisor,
+# node-exporter, kube-state-metrics, API server, CoreDNS) for the Kubernetes
+# dashboards. Grafana is installed separately (dev/grafana/), with Loki and
+# this Prometheus as data sources.
 alertmanager:
   enabled: false
 
 grafana:
   enabled: false
 
+# node-exporter and kube-state-metrics feed the Kubernetes dashboards in
+# Grafana (dotdc/grafana-dashboards-kubernetes, dev/grafana/values.yaml).
 nodeExporter:
-  enabled: false
+  enabled: true
+prometheus-node-exporter:
+  prometheus:
+    monitor:
+      # k8s-views-nodes joins node_uname_info's nodename with
+      # kube_node_info's node. On kind, nodename is the node container's
+      # hostname, which already matches; set it from the pod's node anyway,
+      # as the dashboards' README recommends.
+      relabelings:
+        - action: replace
+          sourceLabels: [__meta_kubernetes_pod_node_name]
+          targetLabel: nodename
 
-# Only for zone-aware Fluentd autoscaling (dev/keda/scaledobject-fluentd-zones.yaml):
-# kube_pod_info maps a Fluentd pod to its node, kube_node_labels a node to
-# its zone. Just the pods and nodes collectors, to keep it small.
+# Default collectors (deployments, namespaces, ...: the dashboards use them).
+# Zone-aware Fluentd autoscaling (dev/keda/scaledobject-fluentd-zones.yaml)
+# also needs kube_node_labels with the zone label: kube_pod_info maps a
+# Fluentd pod to its node, kube_node_labels a node to its zone.
 kubeStateMetrics:
   enabled: true
 kube-state-metrics:
-  collectors:
-    - pods
-    - nodes
   metricLabelsAllowlist:
     - nodes=[topology.kubernetes.io/zone]
 

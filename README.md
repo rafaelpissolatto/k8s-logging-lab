@@ -36,26 +36,29 @@ The setup follows the [kubelynx](https://github.com/rafaelpissolatto/kubelynx) l
 
 ## Versions
 
-Latest releases as of 2026-12-05, pinned in the [Makefile](Makefile):
+Latest releases as of 2026-12-20, pinned in the [Makefile](Makefile):
 
 | Component | Chart | Image |
 |---|---|---|
-| logging-operator | `oci://ghcr.io/kube-logging/helm-charts/logging-operator` **6.9.0** | `ghcr.io/kube-logging/logging-operator:6.9.0` |
-| Fluentd | (operator) | `ghcr.io/kube-logging/logging-operator/fluentd:6.9.0-full` |
-| Fluent Bit | (operator) | `ghcr.io/fluent/fluent-bit:5.1.2` (operator 6.9.0's default) |
+| logging-operator | `oci://ghcr.io/kube-logging/helm-charts/logging-operator` **6.10.0** | `ghcr.io/kube-logging/logging-operator:6.10.0` |
+| Fluentd | (operator) | `ghcr.io/kube-logging/logging-operator/fluentd:6.10.0-full` (fluentd 1.20.1), used in both modes |
+| Fluent Bit | (operator) | `ghcr.io/fluent/fluent-bit:5.2.1` (operator 6.10.0's default) |
 | Loki | `grafana-community/loki` **21.6.6** | `docker.io/grafana/loki:3.7.11` |
 | Grafana | `grafana-community/grafana` 14.7.1 | `grafana/grafana:13.3.2` |
 | MinIO (Silo) | plain manifest | `pgsty/silo:RELEASE.2026-11-12T00-00-00Z` |
 | KEDA | `kedacore/keda` **2.21.1** | `ghcr.io/kedacore/keda:2.21.1` |
-| kube-prometheus-stack | 94.5.0 | |
+| kube-prometheus-stack | **96.2.1** | `prometheus/prometheus:v3.17.0-distroless`; node-exporter and kube-state-metrics on (for the Kubernetes dashboards) |
+| [dotdc/grafana-dashboards-kubernetes](https://github.com/dotdc/grafana-dashboards-kubernetes) | **v3.3.0** (URLs in [dev/grafana/values.yaml](dev/grafana/values.yaml)) | |
 | NGINX Gateway Fabric | 2.8.0 (Gateway API v1.6.3) | |
+| taba (`PIPELINE=queue`) | `oci://ghcr.io/rafaelpontani/charts/taba` **0.3.30** | `rafaelpontani/taba:0.3.30` |
+| Alloy (`PIPELINE=queue`) | plain manifest | `grafana/alloy:v1.22.1` |
 
 Some notes on these choices:
 
 - **Loki chart.** `grafana/loki` (7.x) now targets Grafana Enterprise Logs and still ships Loki 3.6. The maintained OSS chart, with Loki 3.7.11, is `grafana-community/loki`. Grafana's chart moved there too.
 - **Simple scalable mode** (read / write / backend) is deprecated upstream and will be removed in Loki 4. It is fully supported on 3.x and shows the read/write split clearly.
 - **MinIO.** The community Loki chart no longer bundles MinIO, and MinIO Inc. stopped publishing images. The lab runs Silo, the maintained fork the Loki chart itself switched to. It is a drop-in replacement: same S3 API and env vars.
-- **Fluent Bit.** The latest upstream release is 5.2.1. The lab pins 5.1.2, the version operator 6.9.0 is built and tested with.
+- **Fluent Bit.** The lab pins 5.2.1, the latest upstream release and the version operator 6.10.0 is built and tested with.
 
 ## Requirements
 
@@ -74,7 +77,7 @@ make grafana-password # Grafana admin password
 
 | URL | What |
 |---|---|
-| https://grafana.localhost | Grafana (`admin` / `make grafana-password`). Dashboard **Logging lab**, or Explore → Loki |
+| https://grafana.localhost | Grafana (`admin` / `make grafana-password`). Dashboard **Logging lab**, folder **Kubernetes** (global, namespaces, nodes, pods, API server, CoreDNS, Prometheus), or Explore → Loki |
 | https://prometheus.localhost | Pipeline metrics |
 | https://loki.localhost | Loki API (for `logcli --addr=https://loki.localhost`) |
 | https://minio.localhost | Object store console: Loki's chunks and index. Credentials: Secret `loki/minio-credentials` |
@@ -120,6 +123,61 @@ make fluentd-config
 sum by (namespace) (rate({cluster="logging-lab"}[1m]))
 ```
 
+## Queue mode (experiment): Fluentd → taba → Alloy → Loki
+
+`PIPELINE=queue` puts a queue between Fluentd and Loki. The default, `PIPELINE=direct`, is the pipeline described above and does not change.
+
+```mermaid
+flowchart LR
+  fb["Fluent Bit"] -- "forward" --> fd["Fluentd<br/>ClusterFlow clusterflow-label"]
+  fd -- "ClusterOutput taba<br/>(Kafka protocol, rdkafka2)" --> t[("taba<br/>stream logs<br/>4 partitions")]
+  t -- "consumer group alloy" --> a["Alloy ×2<br/>(Deployment)"]
+  a -- "push" --> gw["loki-gateway"]
+```
+
+```sh
+make setup PIPELINE=queue            # new lab, queue mode
+make deploy-logging PIPELINE=queue   # switch a running lab to the queue (installs taba + Alloy)
+make deploy-logging                  # back to direct (taba and Alloy stay; make clean-queue removes them)
+make test PIPELINE=queue
+make queue-status                    # stream partitions: end offset, committed offset and lag per consumer group
+```
+
+| Piece | What |
+|---|---|
+| [taba](https://github.com/rafaelpontani/taba) | Rust messaging server ([values](dev/queue/taba/values.yaml), chart `oci://ghcr.io/rafaelpontani/charts/taba` **0.3.30**, one-node profile, namespace `queue`). The Kafka gateway is on. The stream `logs` is created by a [Job](dev/queue/taba/topic.yaml) (`PUT /topics/logs`: 4 partitions, 1 day, 256 MiB per partition) |
+| [ClusterOutput `taba`](dev/logging/queue/20-clusteroutput-taba.yaml) | The operator's `kafka` output with `use_rdkafka: true`: one Kafka record per log record |
+| [ClusterFlow](dev/logging/queue/30-clusterflow.yaml) | Same name and match as the direct one, routed to `taba`, plus a filter that stamps the event time (`event_time_ns`) |
+| [Alloy](dev/queue/alloy/alloy.yaml) `grafana/alloy:v1.22.1` | The consumer: one Deployment and a config, no code. `loki.source.kafka` → `loki.process` → `loki.write` |
+| Fluentd image | The stock `fluentd:6.10.0-full`, as in direct mode (see below) |
+
+How the two modes compare in Loki: Alloy sets the same stream labels (`namespace`, `pod`, `container`, `node`, `app`, `cluster`), the same line (the record without `kubernetes`, as JSON) and the Fluentd event time as the timestamp. Only `pipeline` differs: `clusterflow` (direct) or `queue`. Dashboards and queries work in both modes, and `{pipeline="queue"}` picks the queued lines.
+
+Why these choices:
+
+- **Kafka protocol on both ends.** Taba's Kafka gateway serves streams (partitioned logs with offsets and consumer groups), not its SQS-like queues. That lets Fluentd use the operator's stock `kafka` output and lets Alloy consume with `loki.source.kafka`, so the consumer needs no code. Its SQS and AMQP gateways would also take Fluentd's `sqs` / `rabbitmq` outputs, but nothing in Alloy reads SQS or AMQP, so the consumer would have to be custom code. The HTTP API is not an option for Fluentd's `http` output: one message per log line means one HTTP request each, because the batch endpoint wants `{"messages":[{"body":…}]}`.
+- **Scaling the consumer.** Each Alloy replica joins the group `alloy`, and taba gives partition *p* to member *p mod n*: 2 replicas take 2 partitions each. Beyond 4 replicas (the partition count) extra ones sit idle. Partitions can be raised later, never lowered.
+- **One node, no auth.** Lab only. Production taba is ≥ 3 nodes with a root token, SASL/PLAIN on the Kafka gateway (the operator's `username` / `password` / `sasl_over_ssl` fields; the password is a taba token) and the S3 backup.
+
+### The Kafka output and the Fluentd image
+
+In `fluentd:6.9.0-full`, neither `kafka2` nor `rdkafka2` loaded:
+
+```
+Unable to activate fluent-plugin-kafka-0.19.8, because bigdecimal-4.1.3 conflicts with bigdecimal (~> 3.1)
+```
+
+That image carried bigdecimal 3.3.1, 4.0.1 and 4.1.3. RubyGems activated the newest, and fluent-plugin-kafka pins `~> 3.1`. Operator 6.10.0 fixed it ([#2354](https://github.com/kube-logging/logging-operator/pull/2354), [#2421](https://github.com/kube-logging/logging-operator/pull/2421)): `fluentd:6.10.0-full` ships bigdecimal 3.3.1 only, with fluent-plugin-kafka 0.19.9 and rdkafka 0.31.0, and `fluentd --dry-run` loads `rdkafka2`. The lab's patched image is gone, and switching modes no longer changes the Fluentd image, so it no longer rolls the Fluentd pods.
+
+### Delivery and what to watch
+
+- **Fluentd → taba.** Fluentd uses the same on-disk buffer and `retry_forever` as the Loki output. `required_acks: -1` waits for the write quorum. Compression stays off (librdkafka's default), because taba refuses compressed batches.
+- **taba → Alloy.** Offsets are committed per partition for the group `alloy`. A restarted or new consumer resumes from the committed offset, and records stay in the stream until `ttl` / `maxBytes`, not until read.
+- **Alloy → Loki.** Alloy commits offsets as it reads, not once Loki has stored the lines. Measured with `make loki-outage` (write path down ~2 min): the lag stayed at 0-20 records the whole time, and the backlog sat in Alloy's memory while `loki.write` retried (10 + 9 batch retries, `loki_write_dropped_entries_total` 0). After `make loki-restore` every minute of the outage was in Loki. `loki.write` gives up on a batch after about 30 min (`max_backoff_retries`), and an Alloy restart during an outage loses what it holds in memory: those offsets are already committed. So the queue frees Fluentd from Loki outages but does not buffer them itself. Making it do that needs a consumer that commits only after Loki accepts the push.
+- **Switching modes.** `direct` → `queue` on a running lab lost nothing (the minute of the switch: 82 lines direct + 150 queued, against ~240/min).
+- **Event time.** The operator's Kafka output has no `use_event_time`, so the Kafka timestamp is the produce time, up to one `flush_interval` (5 s) late. The queue ClusterFlow writes the event time into `event_time_ns`, and Alloy uses that field as the timestamp and removes it from the line. The Loki timestamps match the record's `time` the same way in both modes: off by 1 ns on ~2-3% of lines, from the Fluent Bit → Fluentd hop.
+- **Line format.** The same keys as direct mode, in alphabetical order (Alloy's `toJson`), while direct mode keeps the record's order.
+
 ## Fluentd autoscaling (KEDA)
 
 [dev/keda/scaledobject-fluentd.yaml](dev/keda/scaledobject-fluentd.yaml) scales `logging/lab-fluentd` between 1 and 4 replicas, on two Prometheus triggers (the HPA follows whichever asks for more):
@@ -127,7 +185,7 @@ sum by (namespace) (rate({cluster="logging-lab"}[1m]))
 | Trigger | Query | Per replica |
 |---|---|---|
 | `records` | `sum(rate(fluentd_router_records_total[1m]))`: everything Fluent Bit sends | 100 records/s |
-| `backlog` | `sum(fluentd_output_status_buffer_queue_length{type="loki"})` | 5 queued chunks |
+| `backlog` | `sum(fluentd_output_status_buffer_queue_length{type=~"loki\|rdkafka2"})`: the output's buffer, Loki or taba (`PIPELINE=queue`) | 5 queued chunks |
 
 For KEDA to own the replica count, [00-logging.yaml](dev/logging/00-logging.yaml) leaves `scaling.replicas` unset; the operator only writes `replicas` when it is > 0. Fluentd also runs with `scaling.podManagementPolicy: Parallel` and `scaling.drain.enabled: true`.
 
@@ -183,20 +241,28 @@ Two things found on the way:
 - **Fallback connections stay cross-zone.** kube-proxy picks the endpoint when Fluent Bit connects. While a zone has no ready Fluentd pod (minReplicaCount below the zone count, a zone outage), its Fluent Bit connects to another zone, and keepalive keeps those connections until they are idle for 30 s or used 100 times: with light traffic, minutes. Keep `minReplicaCount` ≥ zones; a lower `keepalive_max_recycle` (FluentbitAgent `network`) bounds how long it lasts.
 
 
-## Known issue: Fluentd rollout under KEDA takes every pod down
+## Fixed in 6.10.0: Fluentd rollout under KEDA took every pod down
 
-**Symptom.** With Fluentd autoscaled and `podManagementPolicy: Parallel`, any change to the Fluentd pod template made through the `Logging` resource (image bump, env, resources…) replaces **all Fluentd pods together** instead of rolling one at a time.
+**Symptom (up to 6.9.0).** With Fluentd autoscaled and `podManagementPolicy: Parallel`, any change to the Fluentd pod template made through the `Logging` resource (image bump, env, resources…) replaced **all Fluentd pods together** instead of rolling one at a time.
 
 **Reported upstream:** [kube-logging/logging-operator#2399](https://github.com/kube-logging/logging-operator/issues/2399) (source: [docs/upstream-issues/](docs/upstream-issues/)), with a minimal reproducer that needs only the operator. Related: [#2401](https://github.com/kube-logging/logging-operator/issues/2401) (same bug for syslog-ng), [#2402](https://github.com/kube-logging/logging-operator/issues/2402) / [PR #2403](https://github.com/kube-logging/logging-operator/pull/2403) (`scaling.updateStrategy`).
 
-**Fix, tested in this lab:** [kube-logging/logging-operator PR #2400](https://github.com/kube-logging/logging-operator/pull/2400). When `scaling.replicas` is unset, the operator copies the live replica count into its update. With it, `make repro-rollout` keeps 4 replicas and rolls one pod at a time. To run a locally built operator image:
+**Fix:** [kube-logging/logging-operator PR #2400](https://github.com/kube-logging/logging-operator/pull/2400) (and [#2409](https://github.com/kube-logging/logging-operator/pull/2409) for syslog-ng), released in **6.10.0** together with `scaling.updateStrategy` ([PR #2403](https://github.com/kube-logging/logging-operator/pull/2403)). When `scaling.replicas` is unset, the operator copies the live replica count into its update.
 
-```sh
-make deploy-logging-operator LOGGING_OPERATOR_IMAGE=logging-operator:6.9.0-fix-replicas   # after kind load docker-image …
-make deploy-logging-operator                                                              # back to the release image
+**Reproduce:** `make repro-rollout`. It holds Fluentd at 4 replicas, changes an env var in `spec.fluentd`, and records `spec.replicas` next to the pod events (`dev/.cache/repro-rollout-*.log`). On 6.10.0 (Kubernetes 1.37) `spec.replicas` stays at 4 and the pods roll 3 → 2 → 1 → 0, each Ready before the next goes (about 8 s per pod, 33 s in all):
+
+```
+16:35:39 >>> Logging change: spec.fluentd.envVars LAB_ROLLOUT
+16:35:39 POD  lab-fluentd-3 Terminating
+16:35:47 POD  lab-fluentd-3 Running 3/3, lab-fluentd-2 Terminating
+16:35:55 POD  lab-fluentd-2 Running 3/3, lab-fluentd-1 Terminating
+16:36:03 POD  lab-fluentd-1 Running 3/3, lab-fluentd-0 Terminating
+16:36:12 STS  spec.replicas=4 ready=4      (never below 4, never fewer than 3 ready)
 ```
 
-**Reproduce:** `make repro-rollout`. It holds Fluentd at 4 replicas, changes an env var in `spec.fluentd`, and records `spec.replicas` next to the pod events (`dev/.cache/repro-rollout-*.log`). Observed on logging-operator 6.9.0, Kubernetes 1.37:
+To test a locally built operator image: `make deploy-logging-operator LOGGING_OPERATOR_IMAGE=repo:tag` after `kind load docker-image`; without it, the release image.
+
+Observed on logging-operator 6.9.0:
 
 ```
 11:31:57 STS  spec.replicas=4 ready=4
@@ -209,7 +275,7 @@ make deploy-logging-operator                                                    
 11:32:36 STS  spec.replicas=4 ready=4
 ```
 
-**Root cause.** It is not the StatefulSet rolling update itself:
+**Root cause (6.9.0).** It was not the StatefulSet rolling update itself:
 
 1. With `scaling.replicas` unset, the operator renders the StatefulSet **without** `replicas` (`pkg/resources/fluentd/statefulset.go`: `if Scaling.Replicas > 0 { sts.Replicas = … }`).
 2. operator-tools only updates when the last-applied diff changes, which is why KEDA and the operator coexist while nothing changes. On any change it sends a **full `Update`** of that object (`pkg/reconciler/resource.go`, operator-tools v0.38.0), and the API server defaults the missing `replicas` to **1**.
@@ -250,6 +316,8 @@ Controls that rule out other causes:
 | `deploy-grafana`, `deploy-demo` | Grafana + dashboard, the two log-generators |
 | `deploy-gateway`, `certs`, `trust-ca-macos` / `-windows` / `-wsl` | HTTPS on `*.localhost` |
 | `deploy-keda`, `deploy-autoscaling` | KEDA, then the Fluentd ScaledObject |
+| `deploy-queue` | `PIPELINE=queue`: taba + stream + Alloy (run by `deploy-logging PIPELINE=queue`) |
+| `queue-status`, `clean-queue` | Stream partitions, offsets and consumer lag; remove taba and Alloy |
 | `load-on`, `load-off`, `loki-outage`, `loki-restore` | Scaling scenarios |
 | `watch-scaling`, `scaling-status` | Fluentd pods, HPA, buffer PVCs, drainer Jobs |
 | `repro-rollout` | The known issue: rollout under KEDA |
@@ -274,6 +342,8 @@ dev/
   loki/              Loki values (simple scalable, S3)
   logging-operator/  operator chart values (operator + CRDs only)
   logging/           Logging, FluentbitAgent, ClusterOutput, ClusterFlow
+    queue/           PIPELINE=queue: ClusterOutput taba, ClusterFlow routed to it
+  queue/             PIPELINE=queue: taba values + stream Job, Alloy consumer
   grafana/           Grafana values + the lab dashboard
   keda/              KEDA values + the Fluentd ScaledObject
   demo/              log-generators: labelled, unlabelled, and the load generator (0 replicas)

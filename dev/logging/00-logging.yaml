@@ -19,13 +19,13 @@ spec:
     # every output plugin the operator supports, Loki included.
     image:
       repository: ghcr.io/kube-logging/logging-operator/fluentd
-      tag: 6.9.0-full
+      tag: 6.10.0-full
     configReloaderImage:
       repository: ghcr.io/kube-logging/logging-operator/config-reloader
-      tag: 6.9.0
+      tag: 6.10.0
     bufferVolumeImage:
       repository: ghcr.io/kube-logging/logging-operator/node-exporter
-      tag: 6.9.0
+      tag: 6.10.0
     scaling:
       # No replicas: KEDA owns the count (dev/keda/scaledobject-fluentd.yaml).
       # The operator only writes the StatefulSet's replicas when this is > 0,
@@ -40,14 +40,13 @@ spec:
       # is true (or the StatefulSet is deleted by hand).
       podManagementPolicy: Parallel
       # How many Fluentd pods a rollout replaces at once (default: 1).
-      # Needs an operator built from PR #2403 and its CRDs: the 6.9.0 CRDs
-      # don't have this field, so kubectl apply rejects it. maxUnavailable
-      # also needs the MaxUnavailableStatefulSet feature gate (beta, on by
-      # default on Kubernetes 1.37).
+      # Since operator 6.10.0 (PR #2403); the 6.9.0 CRDs reject the field.
+      # maxUnavailable also needs the MaxUnavailableStatefulSet feature gate
+      # (beta, on by default on Kubernetes 1.37).
       updateStrategy:
         type: RollingUpdate
         rollingUpdate:
-          maxUnavailable: 10%   # 2 of 4 pods here; e.g. 10% for 60 pods
+          maxUnavailable: 10%   # rounded down, at least 1: 1 of 4 pods here, 6 of 60
       #
       # When a scale-down removes a pod, its buffer PVC stays behind with
       # whatever chunks were not flushed yet. The drainer starts a Job that

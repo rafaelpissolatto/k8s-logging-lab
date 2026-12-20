@@ -1,0 +1,41 @@
+# PIPELINE=queue: Fluentd writes the matched records to the taba stream
+# "logs" (dev/queue/taba/) over Kafka's protocol, one Kafka record per log
+# record, instead of pushing to Loki. Alloy (dev/queue/alloy/) consumes the
+# stream and pushes to Loki.
+#
+# rdkafka2 (librdkafka) rather than the legacy kafka2 (ruby-kafka): taba's
+# gateway serves Produce v3-v8, and librdkafka is a client its docs name as
+# compatible. The plugin loads in the stock fluentd:6.10.0-full image; in
+# 6.9.0-full it failed on a bigdecimal conflict (fixed upstream in #2354).
+#
+# Taba's gateway refuses compressed batches. librdkafka does not compress by
+# default, so leave compression_codec unset.
+apiVersion: logging.banzaicloud.io/v1beta1
+kind: ClusterOutput
+metadata:
+  name: taba
+  namespace: logging
+spec:
+  kafka:
+    brokers: taba-kafka.queue.svc:9092
+    default_topic: logs
+    use_rdkafka: true
+    # Defaults to true and would ask for SASL_SSL. The one-node taba has no
+    # auth; with auth on: username (ignored) + password (a taba token, from a
+    # Secret) over SASL/PLAIN.
+    sasl_over_ssl: false
+    # -1: the broker confirms once the write quorum holds the record.
+    required_acks: -1
+    format:
+      type: json
+    buffer:
+      # Same on-disk buffer as the Loki output: a taba outage fills the
+      # buffer and retries, nothing is dropped. The operator's own default
+      # here would be timekey 10m / timekey_wait 1m.
+      timekey: 1m
+      timekey_wait: 30s
+      timekey_use_utc: true
+      flush_mode: interval
+      flush_interval: 5s
+      retry_forever: true
+      retry_max_interval: 30s

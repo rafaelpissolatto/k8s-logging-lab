@@ -60,7 +60,7 @@ spec:
       metricType: AverageValue
       metadata:
         serverAddress: http://prometheus-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090
-        query: sum(fluentd_output_status_buffer_queue_length{namespace="logging", type="loki"})
+        query: sum(fluentd_output_status_buffer_queue_length{namespace="logging", type=~"loki|rdkafka2"})
         threshold: "5"
         ignoreNullValues: "true"
     - type: prometheus

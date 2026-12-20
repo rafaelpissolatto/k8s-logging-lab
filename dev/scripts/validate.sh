@@ -10,6 +10,10 @@
 #   4. Prometheus scrapes the pipeline: Fluent Bit, Fluentd and Loki.
 #   5. The HTTPS gateway serves every app with a cert from the local CA.
 #
+# PIPELINE=queue (make test PIPELINE=queue) checks the queue mode instead:
+# the ClusterFlow routes to the taba ClusterOutput, the taba stream and the
+# Alloy consumer group are up, and the lines in Loki carry pipeline="queue".
+#
 # Polls where data needs time to arrive: right after `make setup` the first
 # Fluentd buffer flush (10s) and Loki ingestion may not have happened yet.
 set -euo pipefail
@@ -19,6 +23,14 @@ LOKI_NAMESPACE="${LOKI_NAMESPACE:-loki}"
 MONITORING_NAMESPACE="${MONITORING_NAMESPACE:-monitoring}"
 LOKI_PORT="${LOKI_PORT:-3101}"
 PROM_PORT="${PROM_PORT:-9091}"
+PIPELINE="${PIPELINE:-direct}"
+QUEUE_NAMESPACE="${QUEUE_NAMESPACE:-queue}"
+case "$PIPELINE" in
+  direct) OUTPUT=loki; OUTPUT_TYPE=loki;     PIPELINE_LABEL=clusterflow ;;
+  queue)  OUTPUT=taba; OUTPUT_TYPE=rdkafka2; PIPELINE_LABEL=queue ;;
+  *) echo "FAIL: PIPELINE must be direct or queue, not '$PIPELINE'."; exit 1 ;;
+esac
+echo "Pipeline: $PIPELINE"
 
 PIDS=()
 LOGS=()
@@ -55,7 +67,7 @@ port_forward() {
 }
 
 # --- 1. Pipeline resources -------------------------------------------------
-for res in clusterflow/clusterflow-label clusteroutput/loki; do
+for res in clusterflow/clusterflow-label "clusteroutput/$OUTPUT"; do
   active=$(kubectl get "$res" -n "$LOGGING_NAMESPACE" -o jsonpath='{.status.active}')
   problems=$(kubectl get "$res" -n "$LOGGING_NAMESPACE" -o jsonpath='{.status.problems}')
   if [[ "$active" != "true" ]]; then
@@ -66,6 +78,36 @@ for res in clusterflow/clusterflow-label clusteroutput/loki; do
   fi
   echo "PASS: $res is active with no problems."
 done
+ROUTED=$(kubectl get clusterflow/clusterflow-label -n "$LOGGING_NAMESPACE" -o jsonpath='{.spec.globalOutputRefs[*]}')
+[[ "$ROUTED" == "$OUTPUT" ]] || fail "ClusterFlow clusterflow-label routes to '$ROUTED', want '$OUTPUT' for PIPELINE=$PIPELINE: make deploy-logging PIPELINE=$PIPELINE"
+echo "PASS: ClusterFlow clusterflow-label routes to $OUTPUT."
+
+# --- Queue: taba stream and the Alloy consumer ------------------------------
+if [[ "$PIPELINE" == "queue" ]]; then
+  kubectl rollout status statefulset/taba -n "$QUEUE_NAMESPACE" --timeout=60s >/dev/null ||
+    fail "taba is not ready in $QUEUE_NAMESPACE: make deploy-queue"
+  kubectl rollout status deployment/alloy -n "$QUEUE_NAMESPACE" --timeout=60s >/dev/null ||
+    fail "the Alloy consumer is not ready in $QUEUE_NAMESPACE: make deploy-queue"
+  # The taba image has no shell: read the API through the service proxy.
+  partitions() {
+    kubectl get --raw "/api/v1/namespaces/$QUEUE_NAMESPACE/services/taba:8080/proxy/topics/logs/partitions"
+  }
+  P=$(partitions) || fail "taba has no stream 'logs': make deploy-queue"
+  echo "PASS: taba stream 'logs' has $(jq '.partitions | length' <<<"$P") partitions."
+  # Fluentd writes and the consumer group "alloy" commits on every partition
+  # that got records. Polls: the first Fluentd flush and commit take seconds.
+  for _ in $(seq 1 36); do
+    P=$(partitions)
+    END=$(jq '[.partitions[].endOffset] | add' <<<"$P")
+    COMMITTED=$(jq '[.partitions[] | .groups.alloy.committed // 0] | add' <<<"$P")
+    [[ "$END" -gt 0 && "$COMMITTED" -gt 0 ]] && break
+    sleep 5
+  done
+  [[ "$END" -gt 0 ]] || fail "no records in the taba stream after 3 minutes: make logs-fluentd"
+  [[ "$COMMITTED" -gt 0 ]] || fail "the consumer group 'alloy' committed nothing after 3 minutes: kubectl logs -n $QUEUE_NAMESPACE deploy/alloy"
+  LAG=$(jq '[.partitions[] | .groups.alloy.lag // 0] | add' <<<"$P")
+  echo "PASS: taba stream 'logs': $END records written, $COMMITTED consumed by group 'alloy' (lag $LAG)."
+fi
 
 # --- Fluentd autoscaling (KEDA) --------------------------------------------
 POLICY=$(kubectl get statefulset/lab-fluentd -n "$LOGGING_NAMESPACE" -o jsonpath='{.spec.podManagementPolicy}')
@@ -123,11 +165,12 @@ wait_logs() {
   fail "no lines for $selector after 3 minutes."
 }
 
-wait_logs "labelled demo (demo-collected)" '{namespace="demo-collected", app="log-generator"}'
+wait_logs "labelled demo (demo-collected)" "{namespace=\"demo-collected\", app=\"log-generator\", pipeline=\"$PIPELINE_LABEL\"}"
 
-# The stream labels the ClusterOutput sets (dev/logging/20-clusteroutput-loki.yaml).
+# The stream labels the ClusterOutput sets (dev/logging/20-clusteroutput-loki.yaml),
+# or, with PIPELINE=queue, the same labels set by Alloy (dev/queue/alloy/alloy.yaml).
 STREAM=$(curl -s "$LOKI/loki/api/v1/query_range" \
-  --data-urlencode 'query={namespace="demo-collected"}' \
+  --data-urlencode "query={namespace=\"demo-collected\", pipeline=\"$PIPELINE_LABEL\"}" \
   --data-urlencode 'limit=1' --data-urlencode "start=$(( $(date +%s) - 600 ))000000000" |
   jq -c '.data.result[0].stream')
 for label in cluster pipeline namespace pod container node app; do
@@ -185,7 +228,7 @@ prom_wait() {
 }
 
 prom_wait "Fluent Bit input records" 'fluentbit_input_records_total > 0'
-prom_wait "Fluentd output to Loki" 'fluentd_output_status_emit_records{type="loki"} > 0'
+prom_wait "Fluentd output ($OUTPUT_TYPE)" "fluentd_output_status_emit_records{type=\"$OUTPUT_TYPE\"} > 0"
 prom_wait "Loki distributor lines received" 'loki_distributor_lines_received_total > 0'
 
 # --- 5. HTTPS gateway ------------------------------------------------------
@@ -206,4 +249,5 @@ gw_check "Loki" "https://loki.localhost:$HTTPS_PORT/loki/api/v1/status/buildinfo
 gw_check "MinIO console" "https://minio.localhost:$HTTPS_PORT/" 200
 gw_check "HTTP -> HTTPS redirect" "http://grafana.localhost:$HTTP_PORT/api/health" 302
 
-echo "PASS: logs flow Fluent Bit -> Fluentd -> Loki for clusterFlow=\"true\" pods only, and every app is served over HTTPS."
+if [[ "$PIPELINE" == "queue" ]]; then FLOW="Fluent Bit -> Fluentd -> taba -> Alloy -> Loki"; else FLOW="Fluent Bit -> Fluentd -> Loki"; fi
+echo "PASS: logs flow $FLOW for clusterFlow=\"true\" pods only, and every app is served over HTTPS."

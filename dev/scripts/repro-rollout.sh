@@ -16,6 +16,7 @@
 # missing replicas to 1, and Parallel removes all the other pods at once
 # while pod 0 is replaced. The HPA restores the count ~10-15 s later, and
 # the buffer drainer starts Jobs for the "orphaned" PVCs meanwhile.
+# Fixed in 6.10.0 (PR #2400): replicas stay put and the pods roll one by one.
 #
 # Writes the trace to dev/.cache/repro-rollout-<time>.log.
 set -euo pipefail

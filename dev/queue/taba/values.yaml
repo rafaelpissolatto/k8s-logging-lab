@@ -1,0 +1,58 @@
+# Taba (oci://ghcr.io/rafaelpontani/charts/taba): the queue between Fluentd
+# and the consumer in PIPELINE=queue. https://github.com/rafaelpontani/taba
+#
+#   Fluentd (ClusterOutput taba, Kafka protocol) --> taba stream "logs" --> Alloy (consumer group)
+#
+# Taba's Kafka gateway serves streams only (Kafka-style partitioned logs with
+# offsets and consumer groups), not its SQS-like queues. That is what lets both
+# ends use stock Kafka clients: librdkafka in Fluentd, sarama in Alloy.
+#
+# One-node profile (replication.factor 1): one pod, no auth, no cluster TLS,
+# no Secret, no init Job. Lab only. Production is >= 3 nodes with a root token,
+# SASL/PLAIN on the Kafka gateway and S3 backup.
+
+image:
+  # The chart's default tag points at a version Docker Hub does not carry:
+  # pin the release, same as the chart.
+  tag: "0.3.30"
+
+replicaCount: 1
+config:
+  replication:
+    factor: 1
+  telemetry:
+    logs:
+      format: json
+      level: info
+    prometheus:
+      enabled: true
+
+persistence:
+  enabled: true
+  size: 2Gi
+
+gateway:
+  kafka:
+    enabled: true
+    # Empty: the in-cluster Service, taba-kafka.queue.svc:9092. Kafka clients
+    # connect to the bootstrap address, then to the address the broker
+    # advertises, so that one must resolve from Fluentd and Alloy.
+    advertisedAddress: ""
+    # Off: the topic is created by dev/queue/taba/topic.yaml with an explicit
+    # partition count and retention.
+    autoCreateTopics: false
+
+# ServiceMonitor for the operations port (/metrics: topic, partition and
+# consumer-group lag metrics).
+collector:
+  type: prometheus-operator
+
+podDisruptionBudget:
+  enabled: false
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi

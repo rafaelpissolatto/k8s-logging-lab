@@ -1,0 +1,165 @@
+# PIPELINE=queue: the consumer. Grafana Alloy reads the taba stream "logs"
+# over Kafka's protocol and pushes to Loki, so it is one Deployment and a
+# config, no code.
+#
+#   taba stream "logs" (4 partitions) --> Alloy x2 (consumer group "alloy") --> loki-gateway
+#
+# Scaling: every replica joins the consumer group "alloy", and taba gives each
+# partition to one member (partition p to member p % n). Up to 4 replicas share
+# the work, the 5th would sit idle. Lag per partition: `make queue-status`.
+#
+# Loki output is kept the same as the direct mode (dev/logging/20-clusteroutput-loki.yaml),
+# so dashboards and queries work in both modes:
+#   - labels namespace, pod, container, node, app from the record's kubernetes
+#     metadata, plus cluster="logging-lab" and pipeline="queue" (direct: "clusterflow")
+#   - the line is the record as JSON, without kubernetes (and without the
+#     event_time_ns field the queue ClusterFlow adds)
+#   - the timestamp is the Fluentd event time (event_time_ns)
+#
+# Like the logging namespace, this namespace has no clusterFlow label:
+# the pipeline doesn't ship its own logs.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alloy
+  namespace: queue
+data:
+  config.alloy: |
+    logging {
+      level  = "info"
+      format = "logfmt"
+    }
+
+    loki.source.kafka "taba" {
+      brokers  = ["taba-kafka.queue.svc:9092"]
+      topics   = ["logs"]
+      group_id = "alloy"
+      // The Kafka version sarama (Alloy's client) speaks. Tested against
+      // taba's gateway: consumer group join, rebalance and offset commits.
+      version  = "2.2.1"
+      // The Kafka record timestamp is when Fluentd produced it; the event time
+      // comes from event_time_ns below.
+      use_incoming_timestamp = false
+      labels = {
+        cluster  = "logging-lab",
+        pipeline = "queue",
+      }
+      forward_to = [loki.process.k8s.receiver]
+    }
+
+    loki.process "k8s" {
+      stage.json {
+        expressions = {
+          namespace     = "kubernetes.namespace_name",
+          pod           = "kubernetes.pod_name",
+          container     = "kubernetes.container_name",
+          node          = "kubernetes.host",
+          app           = "kubernetes.labels.app",
+          event_time_ns = "",
+        }
+      }
+
+      stage.labels {
+        values = {
+          namespace = "",
+          pod       = "",
+          container = "",
+          node      = "",
+          app       = "",
+        }
+      }
+
+      stage.timestamp {
+        source = "event_time_ns"
+        format = "UnixNs"
+      }
+
+      // The direct mode's remove_keys: [kubernetes].
+      stage.template {
+        source   = "line"
+        template = "{{ omit (fromJson .Entry) \"kubernetes\" \"event_time_ns\" | toJson }}"
+      }
+      stage.output {
+        source = "line"
+      }
+
+      forward_to = [loki.write.loki.receiver]
+    }
+
+    loki.write "loki" {
+      endpoint {
+        url = "http://loki-gateway.loki.svc.cluster.local/loki/api/v1/push"
+        // Retries with backoff up to 30s, ~30 min in all, before a batch is
+        // dropped. While loki.write retries, the consumer stops reading, so
+        // a Loki outage shows up as lag on the taba stream.
+        min_backoff_period  = "500ms"
+        max_backoff_period  = "30s"
+        max_backoff_retries = 60
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alloy
+  namespace: queue
+  labels:
+    app: alloy
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: alloy
+  template:
+    metadata:
+      labels:
+        app: alloy
+    spec:
+      containers:
+        - name: alloy
+          image: docker.io/grafana/alloy:v1.22.1
+          args:
+            - run
+            - /etc/alloy/config.alloy
+            - --server.http.listen-addr=0.0.0.0:12345
+            - --storage.path=/tmp/alloy
+          ports:
+            - name: http-metrics
+              containerPort: 12345
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http-metrics
+            periodSeconds: 5
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alloy
+            - name: storage
+              mountPath: /tmp/alloy
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+      volumes:
+        - name: config
+          configMap:
+            name: alloy
+        - name: storage
+          emptyDir: {}
+---
+# Alloy's own metrics (loki_source_kafka_*, loki_write_*), for
+# kube-prometheus-stack (dev/prometheus/values.yaml picks up every PodMonitor).
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: alloy
+  namespace: queue
+spec:
+  selector:
+    matchLabels:
+      app: alloy
+  podMetricsEndpoints:
+    - port: http-metrics
+      interval: 30s
