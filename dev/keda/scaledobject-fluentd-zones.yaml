@@ -79,7 +79,7 @@ spec:
       name: backlog
       metadata:
         serverAddress: http://prometheus-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090
-        query: sum(fluentd_output_status_buffer_queue_length{namespace="logging", type="loki"}) or vector(0)
+        query: sum(fluentd_output_status_buffer_queue_length{namespace="logging", type=~"loki|rdkafka2"}) or vector(0)
         threshold: "1"
     # Zones with nodes. A constant in a real cluster; a query keeps the
     # formula the same for 2 or 3 zones.

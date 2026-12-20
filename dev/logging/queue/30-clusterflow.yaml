@@ -1,0 +1,28 @@
+# PIPELINE=queue: the same ClusterFlow as dev/logging/30-clusterflow.yaml
+# (same name, same match on clusterFlow: "true"), routed to the taba queue
+# instead of Loki. Applying one file or the other switches the mode; `kubectl
+# apply` removes the filter again when going back to the direct file.
+#
+# The filter stamps each record with its Fluentd event time, in nanoseconds,
+# as a string (an int this size would lose digits as a JSON float in Alloy).
+# The Kafka record's own timestamp is the time rdkafka produced it, up to one
+# flush_interval later, and the operator's Kafka output has no option to use
+# the event time there. Alloy sets the Loki timestamp from this field and
+# drops it from the line (dev/queue/alloy/alloy.yaml).
+apiVersion: logging.banzaicloud.io/v1beta1
+kind: ClusterFlow
+metadata:
+  name: clusterflow-label
+  namespace: logging
+spec:
+  match:
+    - select:
+        labels:
+          clusterFlow: "true"
+  filters:
+    - record_transformer:
+        enable_ruby: true
+        records:
+          - event_time_ns: ${(time.to_r * 1_000_000_000).to_i.to_s}
+  globalOutputRefs:
+    - taba

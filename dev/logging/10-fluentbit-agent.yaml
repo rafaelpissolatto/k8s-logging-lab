@@ -15,11 +15,11 @@ kind: FluentbitAgent
 metadata:
   name: lab
 spec:
-  # The Fluent Bit version logging-operator 6.9.0 defaults to (and is tested
+  # The Fluent Bit version logging-operator 6.10.0 defaults to (and is tested
   # with), pinned here so it is visible.
   image:
     repository: ghcr.io/fluent/fluent-bit
-    tag: 5.1.2
+    tag: 5.2.1
   # Since operator 6.x the metrics endpoint is off unless enabled: true
   # (serviceMonitor alone creates nothing).
   metrics:
@@ -35,7 +35,7 @@ spec:
   configHotReload:
     image:
       repository: ghcr.io/kube-logging/logging-operator/config-reloader
-      tag: 6.9.0
+      tag: 6.10.0
     resources:
       requests:
         cpu: 10m
@@ -47,6 +47,27 @@ spec:
   # (Hot_Reload.Ensure_Thread_Safety off), at the risk of a SIGSEGV that
   # kubelet then restarts. On, as in prod.
   forceHotReloadAfterGrace: true
+  # Fluent Bit's own log ([SERVICE] Log_Level): errors only. The default,
+  # info, logs every hot reload, connection retry and file it starts tailing.
+  # Raise it (warn, info, debug) when troubleshooting the agent.
+  logLevel: error
+  # Forward output keepalive towards the lab-fluentd ClusterIP Service.
+  # kube-proxy picks a Fluentd pod per TCP connection, so keepaliveMaxRecycle
+  # sets how often Fluent Bit reconnects and can land on another pod (new
+  # pods after a scale-up, back to its own zone after a fallback).
+  #
+  # Left unset, it follows the Fluentd replica count:
+  #   1 replica    Fluent Bit defaults: keepalive on, 30s idle, 2000 uses
+  #   >1 replicas  operator: keepalive on, 30s idle, 100 uses, and the notice
+  #                "fluentbit `network` settings have been configured
+  #                automatically..." on every reconcile
+  # Each time KEDA crosses 1 <-> >1 the config changes (one hot reload).
+  # Uncommented, the >1 values apply at every replica count: no notice, no
+  # reload on scaling; at 1 replica only the recycle changes (100 vs 2000).
+  # network:
+  #   keepalive: true
+  #   keepaliveIdleTimeout: 30
+  #   keepaliveMaxRecycle: 100
   # Pod labels are what the ClusterFlow matches on, so keep them (the
   # default) and skip annotations, which nothing here uses.
   filterKubernetes:

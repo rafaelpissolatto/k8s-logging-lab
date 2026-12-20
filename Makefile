@@ -6,17 +6,35 @@
 #     -> Loki       (ClusterOutput; simple scalable, chunks in MinIO)
 #     -> Grafana
 #
+# PIPELINE=queue puts a queue between Fluentd and Loki (dev/queue/):
+#
+#     -> Fluentd    (ClusterOutput taba: Kafka protocol)
+#     -> taba       (stream "logs", queue namespace)
+#     -> Alloy      (Deployment; consumer group, pushes to Loki)
+#     -> Loki
+#
 # CLUSTER_NAME is safe to override (only the kind cluster's own name). The
 # namespaces are not: the manifests in dev/ hardcode them.
 CLUSTER_NAME ?= logging-lab
 LOGGING_NAMESPACE = logging
 LOKI_NAMESPACE = loki
 MONITORING_NAMESPACE = monitoring
+QUEUE_NAMESPACE = queue
 
-# --- Versions (latest as of 2026-12-05) ---
+# How Fluentd delivers to Loki:
+#   direct  Fluentd -> Loki (dev/logging/30-clusterflow.yaml). The default.
+#   queue   Fluentd -> taba -> Alloy -> Loki (dev/logging/queue/, dev/queue/).
+# Applies to setup and deploy-logging; switch a running lab with
+# `make deploy-logging PIPELINE=queue` (or =direct).
+PIPELINE ?= direct
+ifeq ($(filter $(PIPELINE),direct queue),)
+$(error PIPELINE must be direct or queue, not '$(PIPELINE)')
+endif
+
+# --- Versions (latest as of 2026-12-20) ---
 # logging-operator: chart and operator image share the version. The Fluentd,
 # config-reloader and Fluent Bit images are pinned in dev/logging/.
-LOGGING_OPERATOR_VERSION ?= 6.9.0
+LOGGING_OPERATOR_VERSION ?= 6.10.0
 # A locally built operator image (repo:tag, loaded into kind with `kind load
 # docker-image`), e.g. to test a patch. Empty: the chart's release image.
 LOGGING_OPERATOR_IMAGE ?=
@@ -25,10 +43,12 @@ LOGGING_OPERATOR_IMAGE ?=
 LOKI_CHART_VERSION ?= 21.6.6
 LOKI_VERSION ?= 3.7.11
 GRAFANA_CHART_VERSION ?= 14.7.1
-KUBE_PROMETHEUS_STACK_VERSION ?= 94.5.0
+KUBE_PROMETHEUS_STACK_VERSION ?= 96.2.1
 # KEDA: chart and app share the version.
 KEDA_VERSION ?= 2.21.1
 KEDA_NAMESPACE = keda
+# PIPELINE=queue. taba: chart and image share the version.
+TABA_VERSION ?= 0.3.30
 # make load-on: demo-load log-generator replicas (~450 records/s each, measured).
 LOAD_REPLICAS ?= 3
 # make load-on LOAD_ZONE=zone-b: pin the load generators to one zone.
@@ -65,6 +85,7 @@ endef
 
 .PHONY: all preflight cluster helm-repos deploy-prometheus deploy-minio deploy-loki \
         deploy-logging-operator deploy-logging deploy-grafana deploy-demo \
+        deploy-queue queue-status clean-queue \
         deploy-gateway-api certs deploy-gateway trust-ca-macos trust-ca-windows trust-ca-wsl \
         deploy-keda deploy-autoscaling deploy-load load-on load-off loki-outage loki-restore \
         watch-scaling scaling-status repro-rollout zones zone-traffic autoscaling-zones autoscaling-simple \
@@ -143,13 +164,57 @@ deploy-logging-operator:
 		--wait --timeout 5m
 
 # --- The pipeline: Logging, FluentbitAgent, ClusterOutput, ClusterFlow ---
+# PIPELINE=direct applies dev/logging/ as it is. PIPELINE=queue swaps the
+# ClusterFlow for dev/logging/queue/ (same ClusterFlow, routed to the taba
+# ClusterOutput); the Fluentd image and everything else stay the same.
+ifeq ($(PIPELINE),queue)
+deploy-logging: deploy-logging-operator deploy-queue
+	kubectl apply -f dev/logging/00-logging.yaml -f dev/logging/10-fluentbit-agent.yaml \
+		-f dev/logging/20-clusteroutput-loki.yaml
+	kubectl apply -f dev/logging/queue/
+else
 deploy-logging: deploy-logging-operator
 	kubectl apply -f dev/logging/
+	@# Back from PIPELINE=queue: nothing refers to the taba output any more.
+	kubectl delete clusteroutput taba -n $(LOGGING_NAMESPACE) --ignore-not-found
+endif
 	$(call wait_rollout,statefulset/lab-fluentd,$(LOGGING_NAMESPACE))
 	$(call wait_rollout,daemonset/lab-fluentbit,$(LOGGING_NAMESPACE))
 	@# The operator marks a Flow/Output inactive or with problems in its status.
 	kubectl get logging,fluentbitagent -o wide
 	kubectl get clusteroutput,clusterflow -n $(LOGGING_NAMESPACE)
+
+# --- Queue (PIPELINE=queue): taba + the Alloy consumer ---
+# taba (one node, Kafka gateway on), the "logs" stream, then Alloy. After
+# deploy-prometheus (ServiceMonitor/PodMonitor CRDs) and deploy-loki.
+deploy-queue:
+	helm upgrade --install taba oci://ghcr.io/rafaelpontani/charts/taba \
+		--version $(TABA_VERSION) \
+		--namespace $(QUEUE_NAMESPACE) --create-namespace \
+		--values dev/queue/taba/values.yaml \
+		--wait --timeout 5m
+	kubectl delete job taba-topics -n $(QUEUE_NAMESPACE) --ignore-not-found
+	kubectl apply -f dev/queue/taba/topic.yaml
+	kubectl wait --for=condition=complete job/taba-topics -n $(QUEUE_NAMESPACE) --timeout=120s
+	kubectl apply -f dev/queue/alloy/alloy.yaml
+	kubectl rollout status deployment/alloy -n $(QUEUE_NAMESPACE) --timeout=180s
+
+# Partitions of the "logs" stream: end offset, and per consumer group the
+# committed offset and lag.
+queue-status:
+	@kubectl get pods -n $(QUEUE_NAMESPACE) -o wide
+	@echo
+	@# Through the API server's service proxy: the taba image has no shell.
+	@kubectl get --raw /api/v1/namespaces/$(QUEUE_NAMESPACE)/services/taba:8080/proxy/topics/logs/partitions \
+		| jq -r '["PARTITION","END","GROUP","COMMITTED","LAG"], (.partitions[] as $$p | ($$p.groups | to_entries[]? // {key:"-",value:{}}) as $$g | [$$p.partition, $$p.endOffset, $$g.key, ($$g.value.committed // "-"), ($$g.value.lag // "-")]) | @tsv' \
+		| column -t
+
+# Removes taba and Alloy. Run `make deploy-logging` (PIPELINE=direct) first,
+# or Fluentd keeps retrying a queue that is gone.
+clean-queue:
+	kubectl delete -f dev/queue/alloy/alloy.yaml --ignore-not-found
+	helm uninstall taba -n $(QUEUE_NAMESPACE) --ignore-not-found
+	kubectl delete namespace $(QUEUE_NAMESPACE) --ignore-not-found
 
 # --- KEDA (autoscales Fluentd on Prometheus metrics) ---
 # After deploy-prometheus: its ServiceMonitors need the Prometheus Operator CRDs.
@@ -250,13 +315,15 @@ setup: cluster deploy-prometheus deploy-loki deploy-logging deploy-autoscaling d
 	@echo "Loki API:   https://loki.localhost$(HTTPS_SUFFIX)"
 	@echo "MinIO:      https://minio.localhost$(HTTPS_SUFFIX)  (credentials: Secret loki/minio-credentials)"
 	@echo "Trust CA:   make trust-ca-macos (macOS), make trust-ca-windows / trust-ca-wsl (Windows/WSL)"
-	@echo "Validate:   make test"
+	@echo "Pipeline:   $(PIPELINE)$(if $(filter queue,$(PIPELINE)), (Fluentd -> taba -> Alloy -> Loki; make queue-status))"
+	@echo "Validate:   make test$(if $(filter queue,$(PIPELINE)), PIPELINE=queue)"
 
 # --- Validation ---
 test:
 	LOGGING_NAMESPACE=$(LOGGING_NAMESPACE) LOKI_NAMESPACE=$(LOKI_NAMESPACE) \
 	MONITORING_NAMESPACE=$(MONITORING_NAMESPACE) CA_CERT=$(CERT_DIR)/ca.crt \
 	GATEWAY_HTTP_PORT=$(GATEWAY_HTTP_PORT) GATEWAY_HTTPS_PORT=$(GATEWAY_HTTPS_PORT) \
+	PIPELINE=$(PIPELINE) QUEUE_NAMESPACE=$(QUEUE_NAMESPACE) \
 		./dev/scripts/validate.sh
 
 status:

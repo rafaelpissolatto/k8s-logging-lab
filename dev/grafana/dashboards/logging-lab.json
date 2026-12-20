@@ -101,7 +101,7 @@
     {
       "id": 2,
       "type": "timeseries",
-      "title": "2. Fluentd: records sent to Loki",
+      "title": "2. Fluentd: records sent to the output (Loki, or taba with PIPELINE=queue)",
       "description": "Only what the ClusterFlow matched (clusterFlow=\"true\" pods).",
       "datasource": {
         "type": "prometheus",
@@ -122,7 +122,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (pod) (rate(fluentd_output_status_emit_records{type=\"loki\"}[2m]))",
+          "expr": "sum by (pod) (rate(fluentd_output_status_emit_records{type=~\"loki|rdkafka2\"}[2m]))",
           "legendFormat": "{{pod}}"
         }
       ]
@@ -158,7 +158,7 @@
     {
       "id": 4,
       "type": "timeseries",
-      "title": "Fluentd buffer: queued chunks and retries (Loki output)",
+      "title": "Fluentd buffer: queued chunks and retries (Loki or taba output)",
       "description": "A growing queue or retries mean Loki is not taking the logs: scale it down (kubectl scale sts/loki-write -n loki --replicas=0) and watch.",
       "datasource": {
         "type": "prometheus",
@@ -173,12 +173,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(fluentd_output_status_buffer_queue_length{type=\"loki\"})",
+          "expr": "sum(fluentd_output_status_buffer_queue_length{type=~\"loki|rdkafka2\"})",
           "legendFormat": "queued chunks"
         },
         {
           "refId": "B",
-          "expr": "sum(fluentd_output_status_retry_count{type=\"loki\"})",
+          "expr": "sum(fluentd_output_status_retry_count{type=~\"loki|rdkafka2\"})",
           "legendFormat": "retries (total)"
         }
       ]
